@@ -35,6 +35,7 @@ Usage:
   gh-waitor <pr> --merged                 wait until the PR is merged
   gh-waitor <pr> --ready                  wait for checks and the review decision together
   gh-waitor <pr> --threads                wait for a new comment in an unresolved review thread
+  gh-waitor <pr> --activity               wait for anything the PR's author may have to act on
 
 <pr> is a PR URL, owner/repo#123, or a bare number (repo taken from -R or the current directory).
 <job-name> matches the job name or "workflow / job", case-insensitive; * and ? are wildcards.
@@ -109,8 +110,19 @@ Flags:
  merge:
   --merged               wait until the PR is merged; ends early if it is closed without merging
 
+ any activity:
+  --activity             wait for the first of: checks on the head commit passed or failed (at the
+                         first failure), a conversation comment, a review, a comment in any review
+                         thread (resolved ones too), removal from the merge queue, a new merge
+                         conflict, the PR converted to draft, marked ready or reopened, and the PR
+                         merged or closed (also when it already is). Your own comments and actions
+                         do not count, except a removal from the merge queue. Checks that had already
+                         finished on the head when gh-waitor started do not count either, unless
+                         --sha/--head names that commit. Lists every event; exit 0. Takes --sha,
+                         --head, --since and --throttle (wait until events stop coming)
+
 Exit codes:
-  0    checks passed / comment arrived / approved / merged / ready
+  0    checks passed / comment arrived / approved / merged / ready / activity
   1    checks failed / changes requested / closed without merging
   2    usage or API error
   3    nothing to wait for (no checks appeared, the job does not exist, or the PR was
@@ -166,13 +178,14 @@ type options struct {
 	repo, commentFrom, threadFrom, reviewFrom, since, sha, job                             string
 	timeout, interval, settle, grace, warmup, throttle                                     durFlag
 	review, merged, ready, threads, notSelf, noThreads, all, raw, failFast, jsonOut, quiet bool
+	activity                                                                               bool
 }
 
 type result struct {
 	PR  string `json:"pr"`
 	URL string `json:"url"`
 	// passed | failed | no_checks | job_not_found | commented | approved |
-	// changes_requested | thread_comment | ready | merged | closed | timeout
+	// changes_requested | thread_comment | ready | merged | closed | activity | timeout
 	Status         string  `json:"status"`
 	ReviewDecision string  `json:"review_decision,omitempty"` // GitHub's own verdict, when the branch has a review rule
 	MergeCommit    string  `json:"merge_commit,omitempty"`
@@ -206,6 +219,7 @@ func run(args []string) int {
 	fs.IntVar(&o.approvals, "approvals", 0, "")
 	fs.StringVar(&o.approveFrom, "approve-from", "", "")
 	fs.BoolVar(&o.merged, "merged", false, "")
+	fs.BoolVar(&o.activity, "activity", false, "")
 	fs.BoolVar(&o.ready, "ready", false, "")
 	fs.BoolVar(&o.all, "all", false, "")
 	fs.BoolVar(&o.raw, "raw", false, "")
@@ -323,6 +337,8 @@ func run(args []string) int {
 	}
 	reviewMode := (o.review || reviewFromSet || approvalMode) && !o.ready // review only
 	switch {
+	case o.activity && (o.ready || o.merged || commentMode || reviewMode || o.job != "" || o.failFast || o.noThreads):
+		return fail("--activity already watches checks, comments, reviews, threads and the merge; it takes only --sha, --head, --since and --throttle")
 	case o.ready && (o.merged || commentMode || o.review):
 		return fail("--ready already waits for checks and the review; it cannot be combined with --review, --merged or --comment-from")
 	case o.merged && (reviewMode || commentMode || o.job != ""):
@@ -339,8 +355,8 @@ func run(args []string) int {
 		return fail("--comment-from / --thread-from needs a login (or * for anyone)")
 	case commentMode && o.job != "":
 		return fail("a job name and --comment-from / --threads cannot be combined; run them as two commands")
-	case !commentMode && !reviewMode && !o.ready && (o.throttle != 0 || o.since != ""):
-		return fail("--throttle and --since only apply with --comment-from, --review or --ready")
+	case !commentMode && !reviewMode && !o.ready && !o.activity && (o.throttle != 0 || o.since != ""):
+		return fail("--throttle and --since only apply with --comment-from, --review, --ready or --activity")
 	case commentMode && (o.sha != "" || o.failFast):
 		return fail("--sha and --fail-fast only apply when waiting for checks")
 	case o.interval < durFlag(time.Second):
@@ -387,7 +403,9 @@ func run(args []string) int {
 
 	res := result{PR: pr.String(), URL: pr.WebURL()}
 	var step func(context.Context) (bool, time.Duration, error)
-	if o.merged {
+	if o.activity {
+		step = activityStep(gh, pr, o, since, &res, progress)
+	} else if o.merged {
 		step = mergeStep(gh, pr, &res, progress)
 	} else if o.ready {
 		step = readyStep(gh, pr, o, since, &res, progress)
@@ -424,7 +442,7 @@ func run(args []string) int {
 	}
 	emit(pr, o, res)
 	switch res.Status {
-	case "passed", "commented", "approved", "merged", "ready":
+	case "passed", "commented", "approved", "merged", "ready", "activity":
 		return exitOK
 	case "failed", "changes_requested", "thread_comment":
 		return exitFailed

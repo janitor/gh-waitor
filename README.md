@@ -17,6 +17,7 @@ gh-waitor <pr> --approvals=3 --approve-from=a,b       # a and b, plus one more r
 gh-waitor <pr> --merged                               # the PR is merged
 gh-waitor <pr> --ready                                # checks passed and PR approved
 gh-waitor <pr> --threads --throttle=60                # new comment in an unresolved review thread
+gh-waitor <pr> --activity --throttle=60               # anything the PR's author may have to act on
 ```
 
 `<pr>` is a PR URL, `owner/repo#123`, or a bare number (repo from `-R` or the
@@ -149,11 +150,35 @@ merge state (blocked, behind, clean, ...) and whether auto-merge is on. Merges
 can take a long time; the default `--timeout` of 24h covers most, and
 `--timeout 0` waits forever.
 
+**Any activity.** `--activity` is for an agent that looks after a PR until it
+is merged: one command that returns on the first thing the PR's author may have
+to act on, instead of one waiter per kind of event. It ends on:
+
+- checks on the head commit: at the first failure, or once all have passed;
+- a conversation comment or a review (a bare reply in a review thread is
+  reported as the thread comment, with its file, line and thread);
+- a comment in any review thread, resolved ones included, since a reviewer who
+  answers in a resolved thread has reopened it;
+- removal from the merge queue, with GitHub's reason;
+- a merge conflict that was not there on the previous poll;
+- the PR converted to draft, marked ready for review, or reopened;
+- the PR merged or closed, also when it already was when the wait began.
+
+Comments and actions of the account gh-waitor runs as do not count, so an
+agent's own reply does not end its wait; a removal from the merge queue counts
+whoever caused it. Events that were there before the wait began are ignored;
+`--since` reaches back instead. Checks that had already finished on the head
+commit do not count either, unless `--sha` or `--head` names that commit.
+`--throttle` waits until events stop coming, for a reviewer posting a batch.
+The output lists every event with its kind; failed checks come with their log
+excerpt. It exits 0 when something happened and 124 on `--timeout`, so an agent
+can wait in steps (`--timeout 10m`) and look over the whole PR in between.
+
 ## Exit codes
 
 | Code | Meaning |
 | ---- | ------- |
-| 0 | checks passed / comment arrived / approved / merged / ready |
+| 0 | checks passed / comment arrived / approved / merged / ready / activity |
 | 1 | checks failed / changes requested / new thread comment (`--ready`) / closed without merging |
 | 2 | usage or API error |
 | 3 | nothing to wait for: no checks appeared within `--grace`, or the job does not exist |

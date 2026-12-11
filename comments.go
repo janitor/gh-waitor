@@ -34,6 +34,8 @@ type event struct {
 	ID     int64  `json:"id,omitempty"`
 	Thread string `json:"thread_id,omitempty"`
 	New    bool   `json:"new,omitempty"` // appeared while gh-waitor was waiting
+	// Resolved: the thread was resolved (--activity reports replies there too).
+	Resolved bool `json:"resolved,omitempty"`
 
 	// Commit is the commit a review was given on; it may be older than the head.
 	Commit string `json:"commit,omitempty"`
@@ -591,7 +593,10 @@ func quote(b *strings.Builder, indent, body string) {
 func formatEvents(events []event) string {
 	var b strings.Builder
 	for _, e := range events {
-		head := e.Kind + " by " + clean(e.Author, false)
+		head := e.Kind
+		if e.Author != "" {
+			head += " by " + clean(e.Author, false)
+		}
 		if e.State != "" {
 			head += " · " + e.State
 		}
@@ -612,6 +617,9 @@ func formatEvents(events []event) string {
 		}
 		if e.Thread != "" {
 			head += " · thread " + e.Thread
+			if e.Resolved {
+				head += " (resolved)"
+			}
 		}
 		fmt.Fprintf(&b, "--- %s · %s · %s\n", head, e.At.UTC().Format(time.RFC3339), e.URL)
 		quote(&b, "", e.Body)
