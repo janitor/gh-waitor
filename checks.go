@@ -31,8 +31,9 @@ type check struct {
 	LogNote string `json:"log_note,omitempty"`
 
 	key         string
-	attempt     string // GitHub's id of this run or status: tells two attempts apart
-	suiteActive bool   // the workflow run that owns this check has not finished
+	attempt     string   // GitHub's id of this run or status: tells two attempts apart
+	tiedFailed  []string // other failed attempts with the same times, which dedupe folded in
+	suiteActive bool     // the workflow run that owns this check has not finished
 	suiteID     string
 }
 
@@ -237,6 +238,17 @@ func dedupe(nodes []ctxNode) []check {
 		}
 		if old, ok := latest[c.key]; !ok || supersedes(c, old) {
 			latest[c.key] = c
+		}
+	}
+	// A failed attempt tied on its times with the one kept is still an
+	// attempt of its own for --activity.
+	for _, n := range nodes {
+		c := n.toCheck()
+		l, ok := latest[c.key]
+		if ok && c.failed() && c.attempt != l.attempt && timeOf(c.StartedAt).Equal(timeOf(l.StartedAt)) &&
+			timeOf(c.CompletedAt).Equal(timeOf(l.CompletedAt)) {
+			l.tiedFailed = append(l.tiedFailed, c.attempt)
+			latest[c.key] = l
 		}
 	}
 	out := make([]check, 0, len(latest))

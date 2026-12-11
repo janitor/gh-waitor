@@ -274,6 +274,11 @@ func observeChecks(r result) checkState {
 		if c.failed() {
 			st.failed[attemptKey(c)] = true
 		}
+		for _, id := range c.tiedFailed {
+			tied := c
+			tied.attempt = id
+			st.failed[attemptKey(tied)] = true
+		}
 		pending = pending || c.State == statePending
 		// A workflow run that has not finished may still add jobs.
 		fmt.Fprintf(&green, "%s|%s|%s|%s|%t;", c.key, c.attempt, c.State, timeOf(c.CompletedAt).Format(time.RFC3339Nano),
@@ -338,6 +343,7 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 	// The newly failed jobs reported on shownHead, kept for their logs.
 	var failedShown []check
 	shownHead := ""
+	checksNews := false // the batch has a check event, so the list shows the checks
 	seen := map[string]event{}
 	var lastFP string
 	var lastChange time.Time
@@ -380,6 +386,10 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 		now := time.Now()
 		if firstHead == "" {
 			firstHead = a.HeadSHA
+		}
+		if shownHead != "" && a.HeadSHA != shownHead {
+			// A push: the checks listed so far belong to the old head.
+			res.Checks, res.Summary, failedShown, shownHead = nil, nil, nil, ""
 		}
 		if base == nil && since.IsZero() {
 			b := newActivityBase(a)
@@ -439,14 +449,12 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 				}
 				add(event{Kind: kind, Body: cr.Summary.String(), Commit: cr.HeadSHA,
 					URL: pr.WebURL() + "/checks", id: id, fingerprint: id}, now)
+				checksNews = true
 			}
-			if kind != "" || shownHead != "" {
+			if checksNews {
 				// Once checks are news, the list shows them as they are now on
 				// the head, after the failures reported on it, should a
 				// re-run have passed since.
-				if shownHead != "" && shownHead != cr.HeadSHA {
-					failedShown = failedShown[:0]
-				}
 				shownHead = cr.HeadSHA
 				res.Checks, res.Summary = withFailures(cr.Checks, failedShown), cr.Summary
 			}

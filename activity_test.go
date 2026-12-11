@@ -259,6 +259,24 @@ func TestWatchActivityCheckList(t *testing.T) {
 	if len(res.Checks) != 1 || res.Checks[0].State != statePending {
 		t.Errorf("after a push: %+v", res.Checks)
 	}
+	// A push and a merge before the next poll: no checks of the old head.
+	prs := heads("h1", "h1")
+	prs = append(prs, prActivity{State: "MERGED", HeadSHA: "h2"})
+	_, res = runActivityResult(t, options{throttle: durFlag(time.Hour)}, time.Time{}, prs,
+		[]fakeCheck{{head: "h1", checks: []check{mk("build", statePending, 0, true)}},
+			{head: "h1", status: "failed", done: true, checks: []check{mk("build", stateFail, 2, false)}}})
+	if len(res.Checks) != 0 || res.Summary != nil {
+		t.Errorf("merged after a push: %+v", res.Checks)
+	}
+	// The first failure on the new head keeps its job after a passing re-run.
+	_, res = runActivityResult(t, options{throttle: durFlag(time.Hour)}, time.Time{}, heads("h1", "h1", "h2", "h2"),
+		[]fakeCheck{{head: "h1", checks: []check{mk("build", statePending, 0, true)}},
+			{head: "h1", status: "failed", done: true, checks: []check{mk("build", stateFail, 2, false)}},
+			{head: "h2", status: "failed", done: true, checks: []check{mk("build", stateFail, 4, false)}},
+			{head: "h2", status: "passed", done: true, checks: []check{mk("build", statePass, 5, false)}}})
+	if len(res.Checks) != 2 || res.Checks[0].attempt != "build4" {
+		t.Errorf("new head failure: %+v", res.Checks)
+	}
 }
 
 func TestDedupeTie(t *testing.T) {
@@ -272,6 +290,11 @@ func TestDedupeTie(t *testing.T) {
 		if got := dedupe(nodes); len(got) != 1 || got[0].attempt != "A" {
 			t.Errorf("tie: %+v", got)
 		}
+	}
+	// Two failures tied: one row, but both attempts count for --activity.
+	got := dedupe([]ctxNode{node("B", "FAILURE"), node("A", "FAILURE")})
+	if st := observeChecks(result{HeadSHA: "h", Checks: got}); len(got) != 1 || len(st.failed) != 2 {
+		t.Errorf("tied failures: %+v, %v", got, st.failed)
 	}
 }
 
