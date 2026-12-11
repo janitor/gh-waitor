@@ -95,11 +95,21 @@ func findToken(ctx context.Context, host string) (string, error) {
 		}
 	}
 	cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", host)
-	if host != "github.com" && !strings.EqualFold(os.Getenv("GH_HOST"), host) {
+	if host != "github.com" {
+		// gh would hand out GH_TOKEN for other hosts too (github.localhost,
+		// *.ghe.com), and the enterprise variables for any host.
+		enterprise := strings.EqualFold(os.Getenv("GH_HOST"), host)
 		for _, kv := range os.Environ() {
-			if !strings.HasPrefix(kv, "GH_ENTERPRISE_TOKEN=") && !strings.HasPrefix(kv, "GITHUB_ENTERPRISE_TOKEN=") {
-				cmd.Env = append(cmd.Env, kv)
+			name, _, _ := strings.Cut(kv, "=")
+			switch name {
+			case "GH_TOKEN", "GITHUB_TOKEN":
+				continue
+			case "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
+				if !enterprise {
+					continue
+				}
 			}
+			cmd.Env = append(cmd.Env, kv)
 		}
 	}
 	out, err := cmd.Output()

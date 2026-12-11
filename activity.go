@@ -19,22 +19,23 @@ query($owner:String!,$repo:String!,$number:Int!,$after:String,$first:Boolean!){
   viewer{login}
   repository(owner:$owner,name:$repo){
     pullRequest(number:$number){
-      state isDraft mergeable headRefOid
+      state mergeable headRefOid
       comments(last:100) @include(if:$first){nodes{id url body createdAt updatedAt author{__typename login}}}
       reviews(last:100) @include(if:$first){nodes{id url body state submittedAt updatedAt author{__typename login} commit{oid}}}
-      timelineItems(last:50,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT,CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT,REOPENED_EVENT]) @include(if:$first){
+      timelineItems(last:50,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT,CONVERT_TO_DRAFT_EVENT,READY_FOR_REVIEW_EVENT,CLOSED_EVENT,REOPENED_EVENT]) @include(if:$first){
         nodes{
           __typename
           ... on RemovedFromMergeQueueEvent{id createdAt reason actor{__typename login}}
           ... on ConvertToDraftEvent{id createdAt url actor{__typename login}}
           ... on ReadyForReviewEvent{id createdAt url actor{__typename login}}
+          ... on ClosedEvent{id createdAt url actor{__typename login}}
           ... on ReopenedEvent{id createdAt actor{__typename login}}
         }
       }
       reviewThreads(first:100,after:$after){
         pageInfo{hasNextPage endCursor}
         nodes{id isResolved path line originalLine
-          comments(last:50){nodes{id databaseId url body createdAt updatedAt author{__typename login}}}}
+          comments(last:50){nodes{id databaseId url body createdAt publishedAt updatedAt author{__typename login}}}}
       }
     }
   }
@@ -45,7 +46,6 @@ query($owner:String!,$repo:String!,$number:Int!,$after:String,$first:Boolean!){
 type prActivity struct {
 	Viewer    string
 	State     string // OPEN | CLOSED | MERGED
-	IsDraft   bool
 	Mergeable string // MERGEABLE | CONFLICTING | UNKNOWN
 	HeadSHA   string
 	Events    []event // comments, reviews, thread comments and timeline events
@@ -75,7 +75,6 @@ func (c *client) fetchActivity(ctx context.Context, pr prRef) (prActivity, error
 			Repository struct {
 				PullRequest *struct {
 					State, Mergeable, HeadRefOid string
-					IsDraft                      bool
 					Comments, Reviews            *struct{ Nodes []activityNode }
 					TimelineItems                *struct{ Nodes []activityNode }
 					ReviewThreads                struct {
@@ -93,6 +92,7 @@ func (c *client) fetchActivity(ctx context.Context, pr prRef) (prActivity, error
 									ID, URL, Body        string
 									DatabaseID           int64 `json:"databaseId"`
 									CreatedAt, UpdatedAt time.Time
+									PublishedAt          *time.Time // later than CreatedAt for a comment of a pending review
 									Author               *authorNode
 								}
 							}
@@ -109,7 +109,7 @@ func (c *client) fetchActivity(ctx context.Context, pr prRef) (prActivity, error
 			return a, fatalError{fmt.Sprintf("pull request %s not found", pr)}
 		}
 		if vars["first"] == true {
-			a.Viewer, a.State, a.IsDraft, a.Mergeable, a.HeadSHA = resp.Viewer.Login, p.State, p.IsDraft, p.Mergeable, p.HeadRefOid
+			a.Viewer, a.State, a.Mergeable, a.HeadSHA = resp.Viewer.Login, p.State, p.Mergeable, p.HeadRefOid
 			a.Events = append(a.Events, conversationEvents(p.Comments, p.Reviews, p.TimelineItems)...)
 		}
 		for _, t := range p.ReviewThreads.Nodes {
@@ -120,9 +120,13 @@ func (c *client) fetchActivity(ctx context.Context, pr prRef) (prActivity, error
 				line = *t.OriginalLine
 			}
 			for _, n := range t.Comments.Nodes {
-				a.Events = append(a.Events, event{Kind: "thread comment", Author: n.Author.login(), At: n.CreatedAt,
+				at := n.CreatedAt
+				if n.PublishedAt != nil {
+					at = *n.PublishedAt
+				}
+				a.Events = append(a.Events, event{Kind: "thread comment", Author: n.Author.login(), At: at,
 					URL: n.URL, Body: n.Body, Path: t.Path, Line: line, ID: n.DatabaseID, Thread: t.ID, Resolved: t.IsResolved,
-					isBot: n.Author.isBot(), id: n.ID, activity: later(n.CreatedAt, n.UpdatedAt),
+					isBot: n.Author.isBot(), id: n.ID, activity: later(at, n.UpdatedAt),
 					fingerprint: n.ID + "@" + n.UpdatedAt.String()})
 			}
 		}
@@ -138,6 +142,7 @@ var timelineKinds = map[string]string{
 	"RemovedFromMergeQueueEvent": "removed from merge queue",
 	"ConvertToDraftEvent":        "converted to draft",
 	"ReadyForReviewEvent":        "ready for review",
+	"ClosedEvent":                "closed",
 	"ReopenedEvent":              "reopened",
 }
 
@@ -188,17 +193,46 @@ func conversationEvents(comments, reviews, timeline *struct{ Nodes []activityNod
 
 // selfActions are events that count even when the account gh-waitor runs as
 // caused them: being dropped from the merge queue is news whoever queued it.
-var selfActions = map[string]bool{"removed from merge queue": true, "reopened": true}
+var selfActions = map[string]bool{"removed from merge queue": true}
 
-// newActivity picks what is new in a: events not in ignore (what was there on
-// the first poll) and created after since, leaving out the viewer's own
-// comments and actions. It also reports a merge conflict that was not there on
-// the previous poll (prevMergeable; empty on the first), and a PR that is no
-// longer open, since then nothing else is coming.
-func newActivity(a prActivity, prevMergeable string, ignore map[string]bool, since time.Time) []event {
+// connection says which list of the query an event comes from. Each list is
+// read only as far back as its last 100 (or 50) entries, so on the first poll
+// gh-waitor notes the newest time in each: an entry that appears later but is
+// older than that has only scrolled into view, for instance after a deletion.
+func connection(e event) string {
+	switch e.Kind {
+	case "comment", "review", "thread comment":
+		return e.Kind
+	}
+	return "timeline"
+}
+
+// activityBase is what was already there on the first poll.
+type activityBase struct {
+	ignore map[string]bool      // event ids
+	newest map[string]time.Time // per connection
+}
+
+func newActivityBase(a prActivity) activityBase {
+	b := activityBase{ignore: map[string]bool{}, newest: map[string]time.Time{}}
+	for _, e := range a.Events {
+		b.ignore[e.id] = true
+		b.newest[connection(e)] = later(b.newest[connection(e)], e.At)
+	}
+	return b
+}
+
+// newActivity picks the events of a that are new: not in base (nil with
+// --since) and created after since, leaving out the viewer's own comments and
+// actions. A PR that is no longer open is reported by its state, so a close
+// event is left out then.
+func newActivity(a prActivity, base *activityBase, since time.Time) []event {
 	var out []event
 	for _, e := range a.Events {
-		if ignore[e.id] || !e.At.After(since) {
+		if !e.At.After(since) || (e.Kind == "closed" && a.State != "OPEN") {
+			continue
+		}
+		if base != nil && (base.ignore[e.id] || !e.At.After(base.newest[connection(e)])) {
 			continue
 		}
 		if a.Viewer != "" && sameLogin(e.Author, a.Viewer) && !selfActions[e.Kind] {
@@ -206,16 +240,18 @@ func newActivity(a prActivity, prevMergeable string, ignore map[string]bool, sin
 		}
 		out = append(out, e)
 	}
-	if a.Mergeable == "CONFLICTING" && prevMergeable != "" && prevMergeable != "CONFLICTING" {
-		out = append(out, event{Kind: "merge conflict", Body: "the branch conflicts with its base", id: "conflict@" + a.HeadSHA,
-			fingerprint: "conflict@" + a.HeadSHA})
-	}
-	if a.State != "OPEN" {
-		kind := strings.ToLower(a.State) // merged | closed
-		out = append(out, event{Kind: kind, id: kind, fingerprint: kind})
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
 	return out
+}
+
+// checksFingerprint identifies what the checks on the head look like: a re-run
+// on the same commit changes it, a settle period running out does not.
+func checksFingerprint(r result) string {
+	var b strings.Builder
+	b.WriteString(r.HeadSHA)
+	for _, c := range r.Checks {
+		fmt.Fprintf(&b, ";%s|%s|%s", c.key, c.State, timeOf(c.CompletedAt).Format(time.RFC3339Nano))
+	}
+	return b.String()
 }
 
 func activityStep(gh *client, pr prRef, o options, since time.Time, res *result, progress func(string, ...any)) func(context.Context) (bool, time.Duration, error) {
@@ -223,63 +259,41 @@ func activityStep(gh *client, pr prRef, o options, since time.Time, res *result,
 	co.failFast = true
 	var cr result
 	checks := checkStep(gh, pr, co, &cr, func(string, ...any) {})
+	fetch := func(ctx context.Context) (prActivity, error) { return gh.fetchActivity(ctx, pr) }
+	return watchActivity(pr, o, since, res, progress, fetch, checks, &cr)
+}
+
+// watchActivity is --activity with its two GitHub reads passed in: fetch for
+// the PR's activity, and checks, a checkStep writing into cr.
+func watchActivity(pr prRef, o options, since time.Time, res *result, progress func(string, ...any),
+	fetch func(context.Context) (prActivity, error), checks func(context.Context) (bool, time.Duration, error),
+	cr *result) func(context.Context) (bool, time.Duration, error) {
 	throttle := time.Duration(o.throttle)
-	var ignore map[string]bool
-	prevMergeable := ""
-	ignoredHead := "" // checks already finished on this head before gh-waitor started
+	var base *activityBase
+	first := true
+	mergeable := "" // the last definite answer: MERGEABLE or CONFLICTING
+	// The checks as they were when the wait began; with --sha/--head that
+	// commit's verdict is wanted even if it is already there.
+	checksBase, checksBaseSet := "", o.sha != ""
 	seen := map[string]event{}
 	var lastFP string
 	var lastChange time.Time
 	progress("waiting for activity on the pull request")
-	return func(ctx context.Context) (bool, time.Duration, error) {
-		a, err := gh.fetchActivity(ctx, pr)
-		if err != nil {
-			return false, 0, err
+	add := func(e event, now time.Time) {
+		if old, ok := seen[e.id]; ok && e.At.IsZero() {
+			e.At = old.At
 		}
-		checksDone, checksWait, err := checks(ctx)
-		if err != nil {
-			return false, 0, err
+		if e.At.IsZero() { // a state seen now, not a dated event
+			e.At = now
 		}
-		now := time.Now()
-		if ignore == nil {
-			ignore = map[string]bool{}
-			if since.IsZero() {
-				for _, e := range a.Events {
-					ignore[e.id] = true
-				}
-				if checksDone && o.sha == "" {
-					ignoredHead = cr.HeadSHA
-				}
-			}
+		if e.URL == "" {
+			e.URL = pr.WebURL()
 		}
-		for _, e := range newActivity(a, prevMergeable, ignore, since) {
-			if _, ok := seen[e.id]; ok {
-				continue
-			}
-			if e.At.IsZero() { // a state seen now, not a dated event
-				e.At = now
-			}
-			if e.URL == "" {
-				e.URL = pr.WebURL()
-			}
-			seen[e.id] = e
-		}
-		prevMergeable = a.Mergeable
-		// A verdict on the head commit: failed at the first failure, passed
-		// once everything settled. Nothing to wait for is not news.
-		if checksDone && cr.HeadSHA != ignoredHead && (cr.Status == "passed" || cr.Status == "failed") {
-			id := "checks@" + cr.HeadSHA + "@" + cr.Status
-			if _, ok := seen[id]; !ok {
-				res.Checks, res.Summary = cr.Checks, cr.Summary // listed only when they are the news
-				seen[id] = event{Kind: "checks " + cr.Status, Body: cr.Summary.String(), Commit: cr.HeadSHA, At: now,
-					URL: pr.WebURL() + "/checks", id: id, fingerprint: id}
-			}
-		}
-		res.HeadSHA, res.PRState = cr.HeadSHA, a.State
-		if res.HeadSHA == "" {
-			res.HeadSHA = a.HeadSHA
-		}
+		seen[e.id] = e // the latest version, should a comment be edited while throttling
+	}
+	finish := func(status string) {
 		events := make([]event, 0, len(seen))
+		var kinds []string
 		for _, e := range seen {
 			events = append(events, e)
 		}
@@ -289,24 +303,90 @@ func activityStep(gh *client, pr prRef, o options, since time.Time, res *result,
 			}
 			return events[i].id < events[j].id
 		})
-		res.Comments = events
-		if len(events) == 0 {
-			return false, checksWait, nil
+		for _, e := range events {
+			kinds = append(kinds, e.Kind)
 		}
+		res.Comments, res.Status, res.Message = events, status, strings.Join(kinds, ", ")
+	}
+	return func(ctx context.Context) (bool, time.Duration, error) {
+		a, err := fetch(ctx)
+		if err != nil {
+			return false, 0, err
+		}
+		now := time.Now()
+		if base == nil && since.IsZero() {
+			b := newActivityBase(a)
+			base = &b
+		}
+		for _, e := range newActivity(a, base, since) {
+			add(e, now)
+		}
+		switch a.Mergeable {
+		case "CONFLICTING":
+			if mergeable == "MERGEABLE" {
+				add(event{Kind: "merge conflict", Body: "the branch conflicts with its base", id: "conflict@" + a.HeadSHA,
+					fingerprint: "conflict@" + a.HeadSHA}, now)
+			}
+			mergeable = a.Mergeable
+		case "MERGEABLE":
+			mergeable = a.Mergeable
+		}
+		res.HeadSHA, res.PRState = a.HeadSHA, a.State
+		if a.State != "OPEN" { // nothing else is coming: no throttle, no checks
+			kind := strings.ToLower(a.State) // merged | closed
+			add(event{Kind: kind, id: kind, fingerprint: kind}, now)
+			finish("activity")
+			return true, 0, nil
+		}
+		checksDone, wait, err := checks(ctx)
+		if err != nil && len(seen) == 0 {
+			return false, 0, err
+		}
+		if err == nil {
+			fp := checksFingerprint(*cr)
+			if !checksBaseSet && cr.HeadSHA != "" && cr.HeadSHA == a.HeadSHA {
+				checksBase, checksBaseSet = fp, true
+			}
+			// A verdict on the head commit: failed at the first failure,
+			// passed once everything settled. Nothing to wait for is not news.
+			if checksBaseSet && checksDone && fp != checksBase && (cr.Status == "passed" || cr.Status == "failed") {
+				id := "checks@" + cr.HeadSHA + "@" + cr.Status
+				if _, ok := seen[id]; !ok {
+					res.Checks, res.Summary = cr.Checks, cr.Summary // listed only when they are the news
+					add(event{Kind: "checks " + cr.Status, Body: cr.Summary.String(), Commit: cr.HeadSHA,
+						URL: pr.WebURL() + "/checks", id: id, fingerprint: id}, now)
+				}
+			}
+		}
+		if len(seen) == 0 {
+			first = false
+			return false, wait, nil
+		}
+		events := make([]event, 0, len(seen))
+		for _, e := range seen {
+			events = append(events, e)
+		}
+		sort.SliceStable(events, func(i, j int) bool { return events[i].id < events[j].id })
 		if fp := fingerprint(events); fp != lastFP {
 			lastFP, lastChange = fp, now
+			if first { // events from before the wait (--since): quiet since the last of them
+				var last time.Time
+				for _, e := range events {
+					last = later(last, e.activity)
+				}
+				if !last.IsZero() && last.Before(now) {
+					lastChange = last
+				}
+			}
 			if throttle > 0 {
 				progress("%d event(s) so far; waiting for %s of quiet", len(events), throttle)
 			}
 		}
+		first = false
 		if rem := throttle - now.Sub(lastChange); rem > 0 {
 			return false, rem, nil
 		}
-		var kinds []string
-		for _, e := range events {
-			kinds = append(kinds, e.Kind)
-		}
-		res.Status, res.Message = "activity", strings.Join(kinds, ", ")
+		finish("activity")
 		return true, 0, nil
 	}
 }

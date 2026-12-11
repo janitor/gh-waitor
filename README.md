@@ -161,14 +161,17 @@ to act on, instead of one waiter per kind of event. It ends on:
   answers in a resolved thread has reopened it;
 - removal from the merge queue, with GitHub's reason;
 - a merge conflict that was not there on the previous poll;
-- the PR converted to draft, marked ready for review, or reopened;
+- the PR converted to draft, marked ready for review, closed and reopened, or
+  reopened;
 - the PR merged or closed, also when it already was when the wait began.
 
 Comments and actions of the account gh-waitor runs as do not count, so an
 agent's own reply does not end its wait; a removal from the merge queue counts
 whoever caused it. Events that were there before the wait began are ignored;
-`--since` reaches back instead. Checks that had already finished on the head
-commit do not count either, unless `--sha` or `--head` names that commit.
+`--since` reaches back instead, as far as the last 100 conversation comments,
+100 reviews, 50 timeline events and 50 comments per review thread. Checks as they stood when the wait began do
+not count either, `--since` or not, unless `--sha` or `--head` names that
+commit; a re-run on the same commit does.
 `--throttle` waits until events stop coming, for a reviewer posting a batch.
 The output lists every event with its kind; failed checks come with their log
 excerpt. It exits 0 when something happened and 124 on `--timeout`, so an agent
