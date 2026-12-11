@@ -32,7 +32,7 @@ type check struct {
 
 	key         string
 	attempt     string // GitHub's id of this run or status: tells two attempts apart
-	suiteActive bool     // the workflow run that owns this check has not finished
+	suiteActive bool   // the workflow run that owns this check has not finished
 	suiteID     string
 }
 
