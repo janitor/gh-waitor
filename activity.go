@@ -231,12 +231,11 @@ func newActivityBase(a prActivity) activityBase {
 func newActivity(a prActivity, base *activityBase, since time.Time) []event {
 	lastClose := "" // the close that made the PR closed or came with its merge
 	if a.State != "OPEN" {
-		var at time.Time
-		for _, e := range a.Events {
-			switch {
-			case e.Kind == "closed" && !e.At.Before(at):
-				lastClose, at = e.id, e.At
-			case e.Kind == "reopened" && e.At.After(at):
+		for _, e := range a.Events { // the timeline is in order, even within a second
+			switch e.Kind {
+			case "closed":
+				lastClose = e.id
+			case "reopened":
 				lastClose = ""
 			}
 		}
@@ -273,7 +272,7 @@ func observeChecks(r result) checkState {
 	pending := false
 	for _, c := range checks {
 		if c.failed() {
-			st.failed[c.key+"@"+c.attempt+"@"+timeOf(c.CompletedAt).Format(time.RFC3339Nano)] = true
+			st.failed[attemptKey(c)] = true
 		}
 		pending = pending || c.State == statePending
 		// A workflow run that has not finished may still add jobs.
@@ -286,13 +285,16 @@ func observeChecks(r result) checkState {
 	return st
 }
 
+func attemptKey(c check) string {
+	return c.key + "@" + c.attempt + "@" + timeOf(c.CompletedAt).Format(time.RFC3339Nano)
+}
+
 // checkNews compares the checks now with what is already known: known holds
 // the failed attempts of the commit as the wait began and those reported
 // since, and green the passing verdict already seen ("" if none). News is a
 // failed attempt not in known, or a passing verdict that differs from green.
-// It adds what it reports to known.
-func checkNews(now checkState, known map[string]bool, green, status string, done bool) (kind, id string) {
-	var fresh []string
+// It adds what it reports to known, and returns the new failed attempts.
+func checkNews(now checkState, known map[string]bool, green, status string, done bool) (kind, id string, fresh []string) {
 	for a := range now.failed {
 		if !known[now.head+"@"+a] {
 			fresh = append(fresh, a)
@@ -302,11 +304,11 @@ func checkNews(now checkState, known map[string]bool, green, status string, done
 	sort.Strings(fresh)
 	switch {
 	case len(fresh) > 0:
-		return "checks failed", "checks failed@" + now.head + "@" + strings.Join(fresh, ",")
+		return "checks failed", "checks failed@" + now.head + "@" + strings.Join(fresh, ","), fresh
 	case done && status == "passed" && now.green != green:
-		return "checks passed", "checks passed@" + now.head + "@" + now.green
+		return "checks passed", "checks passed@" + now.head + "@" + now.green, nil
 	}
-	return "", ""
+	return "", "", nil
 }
 
 func activityStep(gh *client, pr prRef, o options, since time.Time, res *result, progress func(string, ...any)) func(context.Context) (bool, time.Duration, error) {
@@ -333,7 +335,9 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 	knownFailed := map[string]bool{} // head@attempt
 	green := ""                      // the passing verdict last seen
 	checksBaseSet := o.sha != ""
-	var failedShown []check // failed jobs reported, kept for their logs
+	// The newly failed jobs reported on shownHead, kept for their logs.
+	var failedShown []check
+	shownHead := ""
 	seen := map[string]event{}
 	var lastFP string
 	var lastChange time.Time
@@ -419,20 +423,32 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 				}
 				checksBaseSet = true
 			}
-			if kind, id := checkNews(st, knownFailed, green, cr.Status, checksDone); kind != "" {
+			kind, id, fresh := checkNews(st, knownFailed, green, cr.Status, checksDone)
+			if kind != "" {
 				if st.green != "" {
 					green = st.green
 				}
+				isFresh := map[string]bool{}
+				for _, a := range fresh {
+					isFresh[a] = true
+				}
 				for _, c := range cr.Checks {
-					if c.failed() {
+					if isFresh[attemptKey(c)] {
 						failedShown = append(failedShown, c)
 					}
 				}
-				// The checks as they are now, and every failure reported in
-				// between, for its log, should a re-run have passed since.
-				res.Checks, res.Summary = withFailures(cr.Checks, failedShown), cr.Summary
 				add(event{Kind: kind, Body: cr.Summary.String(), Commit: cr.HeadSHA,
 					URL: pr.WebURL() + "/checks", id: id, fingerprint: id}, now)
+			}
+			if kind != "" || shownHead != "" {
+				// Once checks are news, the list shows them as they are now on
+				// the head, after the failures reported on it, should a
+				// re-run have passed since.
+				if shownHead != "" && shownHead != cr.HeadSHA {
+					failedShown = failedShown[:0]
+				}
+				shownHead = cr.HeadSHA
+				res.Checks, res.Summary = withFailures(cr.Checks, failedShown), cr.Summary
 			}
 		}
 		if len(seen) == 0 {
@@ -469,17 +485,15 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 	}
 }
 
-// withFailures is checks plus the failed attempts in failed that it no longer
-// shows, each once.
+// withFailures is the failed attempts in failed, each once, then the rest of
+// checks. The new failures come first, so they get their logs before any
+// failure that was there already.
 func withFailures(checks, failed []check) []check {
-	out := append([]check(nil), checks...)
+	var out []check
 	have := map[string]bool{}
-	for _, c := range checks {
-		have[c.key+"@"+c.attempt] = true
-	}
-	for _, c := range failed {
-		if !have[c.key+"@"+c.attempt] {
-			have[c.key+"@"+c.attempt] = true
+	for _, c := range append(append([]check(nil), failed...), checks...) {
+		if !have[attemptKey(c)] {
+			have[attemptKey(c)] = true
 			out = append(out, c)
 		}
 	}

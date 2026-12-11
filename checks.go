@@ -297,7 +297,15 @@ func supersedes(c, old check) bool {
 	if cs, os := timeOf(c.StartedAt), timeOf(old.StartedAt); !cs.Equal(os) {
 		return cs.After(os)
 	}
-	return timeOf(c.CompletedAt).After(timeOf(old.CompletedAt))
+	if cc, oc := timeOf(c.CompletedAt), timeOf(old.CompletedAt); !cc.Equal(oc) {
+		return cc.After(oc)
+	}
+	// Two runs at the same times: never hide a failure behind a pass, and
+	// otherwise pick the same one on every poll.
+	if c.failed() != old.failed() {
+		return c.failed()
+	}
+	return c.attempt > old.attempt
 }
 
 func timeOf(t *time.Time) time.Time {

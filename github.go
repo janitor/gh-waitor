@@ -96,7 +96,7 @@ func findToken(ctx context.Context, host string) (string, error) {
 	}
 	cmd := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", host)
 	if host != "github.com" {
-		cmd.Env = tokenEnv(os.Environ(), host)
+		cmd.Env = tokenEnv(os.Environ(), host, os.Getenv("GH_HOST"))
 	}
 	out, err := cmd.Output()
 	if tok := strings.TrimSpace(string(out)); err == nil && tok != "" {
@@ -108,13 +108,7 @@ func findToken(ctx context.Context, host string) (string, error) {
 // tokenEnv is the environment for `gh auth token` for a host other than
 // github.com. gh would hand out GH_TOKEN for other hosts too (github.localhost,
 // *.ghe.com), and the enterprise variables for any host but the one in GH_HOST.
-func tokenEnv(environ []string, host string) []string {
-	var ghHost string
-	for _, kv := range environ {
-		if name, v, _ := strings.Cut(kv, "="); strings.EqualFold(name, "GH_HOST") {
-			ghHost = v
-		}
-	}
+func tokenEnv(environ []string, host, ghHost string) []string {
 	env := []string{}
 	for _, kv := range environ {
 		name, _, _ := strings.Cut(kv, "=")

@@ -74,6 +74,11 @@ func TestNewActivity(t *testing.T) {
 	if k := ids(newActivity(a, &base, time.Time{})); k != "close1,reopen" {
 		t.Errorf("merged without its own close: events = %s", k)
 	}
+	// In the same second, the timeline order decides.
+	a.Events = []event{ev("close1", "closed", "alice", 10), ev("reopen", "reopened", "alice", 10)}
+	if k := ids(newActivity(a, &base, time.Time{})); k != "close1,reopen" {
+		t.Errorf("same-second reopen: events = %s", k)
+	}
 }
 
 func mk(name, state string, minute int, running bool) check {
@@ -196,15 +201,15 @@ func TestCheckNews(t *testing.T) {
 	// The order GitHub lists checks in does not matter.
 	a := observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", statePass, 1, false), mk("b", statePass, 1, false)}})
 	b := observeChecks(result{HeadSHA: "h", Checks: []check{mk("b", statePass, 1, false), mk("a", statePass, 1, false)}})
-	if kind, _ := checkNews(b, map[string]bool{}, a.green, "passed", true); kind != "" {
+	if kind, _, _ := checkNews(b, map[string]bool{}, a.green, "passed", true); kind != "" {
 		t.Errorf("reordered checks: %q", kind)
 	}
 	// Two attempts that completed in the same second are still two.
 	known := map[string]bool{}
 	first, second := mk("a", stateFail, 1, false), mk("a", stateFail, 1, false)
 	second.attempt = "other"
-	_, id1 := checkNews(observeChecks(result{HeadSHA: "h", Checks: []check{first}}), known, "", "failed", true)
-	_, id2 := checkNews(observeChecks(result{HeadSHA: "h", Checks: []check{second}}), known, "", "failed", true)
+	_, id1, _ := checkNews(observeChecks(result{HeadSHA: "h", Checks: []check{first}}), known, "", "failed", true)
+	_, id2, _ := checkNews(observeChecks(result{HeadSHA: "h", Checks: []check{second}}), known, "", "failed", true)
 	if id1 == "" || id2 == "" || id1 == id2 {
 		t.Errorf("attempt ids %q, %q", id1, id2)
 	}
@@ -213,7 +218,7 @@ func TestCheckNews(t *testing.T) {
 	both := observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", stateFail, 1, false), mk("b", stateFail, 1, false)}})
 	one := observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", statePending, 0, false), mk("b", stateFail, 1, false)}})
 	checkNews(both, known, "", "failed", true)
-	if kind, _ := checkNews(one, known, "", "failed", true); kind != "" {
+	if kind, _, _ := checkNews(one, known, "", "failed", true); kind != "" {
 		t.Errorf("shrinking failures: %q", kind)
 	}
 }
@@ -231,18 +236,50 @@ func TestWatchActivityRerunsWhileThrottling(t *testing.T) {
 	if strings.Join(kinds, ",") != "checks passed,checks failed,checks passed" {
 		t.Errorf("events: %v", kinds)
 	}
-	// The checks as they are now, plus the failed attempt for its log.
-	if len(res.Checks) != 2 || res.Checks[0].State != statePass || res.Checks[1].State != stateFail {
+	// The failed attempt, for its log, then the checks as they are now.
+	if len(res.Checks) != 2 || res.Checks[0].State != stateFail || res.Checks[1].State != statePass {
 		t.Errorf("checks: %+v", res.Checks)
+	}
+}
+
+func TestWatchActivityCheckList(t *testing.T) {
+	old := mk("old", stateFail, 1, false)
+	// A failure that was there already comes after the new one, for the log budget.
+	_, res := runActivityResult(t, options{throttle: durFlag(time.Hour)}, time.Time{}, heads("h1"),
+		[]fakeCheck{{head: "h1", status: "failed", done: true, checks: []check{old, mk("new", statePending, 0, false)}},
+			{head: "h1", status: "failed", done: true, checks: []check{old, mk("new", stateFail, 2, false)}}})
+	if len(res.Checks) != 2 || res.Checks[0].Name != "new" {
+		t.Errorf("checks: %+v", res.Checks)
+	}
+	// A push during the quiet period: the list shows the new head's checks.
+	_, res = runActivityResult(t, options{throttle: durFlag(time.Hour)}, time.Time{}, heads("h1", "h1", "h2"),
+		[]fakeCheck{{head: "h1", checks: []check{mk("build", statePending, 0, true)}},
+			{head: "h1", status: "failed", done: true, checks: []check{mk("build", stateFail, 2, false)}},
+			{head: "h2", checks: []check{mk("build", statePending, 0, true)}}})
+	if len(res.Checks) != 1 || res.Checks[0].State != statePending {
+		t.Errorf("after a push: %+v", res.Checks)
+	}
+}
+
+func TestDedupeTie(t *testing.T) {
+	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	node := func(id, conclusion string) ctxNode {
+		return ctxNode{Typename: "CheckRun", ID: id, Name: "req", Status: "COMPLETED", Conclusion: conclusion,
+			StartedAt: &at, CompletedAt: &at}
+	}
+	for _, nodes := range [][]ctxNode{{node("A", "SUCCESS"), node("B", "FAILURE")}, {node("B", "FAILURE"), node("A", "SUCCESS")}} {
+		if got := dedupe(nodes); len(got) != 1 || got[0].attempt != "B" {
+			t.Errorf("tie: %+v", got)
+		}
 	}
 }
 
 func TestTokenEnv(t *testing.T) {
 	env := []string{"PATH=/bin", "Gh_Token=a", "github_token=b", "Gh_Enterprise_Token=c", "GH_HOST=ghe.corp"}
-	if got := strings.Join(tokenEnv(env, "github.localhost"), " "); got != "PATH=/bin GH_HOST=ghe.corp" {
+	if got := strings.Join(tokenEnv(env, "github.localhost", "ghe.corp"), " "); got != "PATH=/bin GH_HOST=ghe.corp" {
 		t.Errorf("other host: %s", got)
 	}
-	if got := strings.Join(tokenEnv(env, "GHE.corp"), " "); got != "PATH=/bin Gh_Enterprise_Token=c GH_HOST=ghe.corp" {
+	if got := strings.Join(tokenEnv(env, "GHE.corp", "ghe.corp"), " "); got != "PATH=/bin Gh_Enterprise_Token=c GH_HOST=ghe.corp" {
 		t.Errorf("GH_HOST: %s", got)
 	}
 }
