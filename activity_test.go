@@ -267,8 +267,9 @@ func TestDedupeTie(t *testing.T) {
 		return ctxNode{Typename: "CheckRun", ID: id, Name: "req", Status: "COMPLETED", Conclusion: conclusion,
 			StartedAt: &at, CompletedAt: &at}
 	}
-	for _, nodes := range [][]ctxNode{{node("A", "SUCCESS"), node("B", "FAILURE")}, {node("B", "FAILURE"), node("A", "SUCCESS")}} {
-		if got := dedupe(nodes); len(got) != 1 || got[0].attempt != "B" {
+	// The failed run has the smaller id, so only the failure rule keeps it.
+	for _, nodes := range [][]ctxNode{{node("B", "SUCCESS"), node("A", "FAILURE")}, {node("A", "FAILURE"), node("B", "SUCCESS")}} {
+		if got := dedupe(nodes); len(got) != 1 || got[0].attempt != "A" {
 			t.Errorf("tie: %+v", got)
 		}
 	}
