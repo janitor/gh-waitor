@@ -27,7 +27,7 @@ func TestNewActivity(t *testing.T) {
 		ev("older", "comment", "alice", 2), // scrolled into view after a deletion
 		ev("c1", "comment", "alice", 5),
 		ev("mine", "comment", "me", 6),
-		ev("t1", "thread comment", "bot", 1), // a reply in an old thread: its own list
+		{Kind: "thread comment", Author: "bot", At: t0.Add(time.Minute), Thread: "T9", id: "t1"}, // its own list
 		ev("draft-me", "converted to draft", "me", 8),
 		ev("reopen-me", "reopened", "me", 8),
 		ev("dequeued", "removed from merge queue", "me", 9),
@@ -41,23 +41,38 @@ func TestNewActivity(t *testing.T) {
 	if k := ids(newActivity(a, nil, t0.Add(4*time.Minute))); k != "c1,dequeued" {
 		t.Errorf("since: events = %s", k)
 	}
-	// A close is reported by the state once the PR is closed.
-	a.Events = []event{ev("close", "closed", "alice", 10)}
-	if k := ids(newActivity(a, &base, time.Time{})); k != "close" {
+	// A new comment in the same second as the newest known one counts.
+	a.Events = []event{ev("old", "comment", "alice", 3), ev("tie", "comment", "bob", 3)}
+	if k := ids(newActivity(a, &base, time.Time{})); k != "tie" {
+		t.Errorf("same second: events = %s", k)
+	}
+	// The close that made the PR closed is reported by its state; an earlier
+	// one, before a reopen, is an event of its own.
+	a.Events = []event{ev("close1", "closed", "alice", 10), ev("close2", "closed", "alice", 12)}
+	if k := ids(newActivity(a, &base, time.Time{})); k != "close1,close2" {
 		t.Errorf("open: events = %s", k)
 	}
 	a.State = "CLOSED"
-	if k := ids(newActivity(a, &base, time.Time{})); k != "" {
+	if k := ids(newActivity(a, &base, time.Time{})); k != "close1" {
 		t.Errorf("closed: events = %s", k)
 	}
 }
 
-// fakeChecks stands in for checkStep: each call takes the next state.
+func mk(name, state string, minute int, running bool) check {
+	c := check{Name: name, State: state, key: "run|" + name, suiteActive: running}
+	if state != statePending {
+		at := time.Date(2026, 12, 1, 10, minute, 0, 0, time.UTC)
+		c.CompletedAt = &at
+	}
+	return c
+}
+
+// fakeCheck is one answer of the checks read.
 type fakeCheck struct {
 	head, status string
 	done         bool
 	err          error
-	completed    int // minute the check completed; 0 = pending
+	checks       []check
 }
 
 func fakeChecks(cr *result, states *[]fakeCheck) func(context.Context) (bool, time.Duration, error) {
@@ -69,21 +84,19 @@ func fakeChecks(cr *result, states *[]fakeCheck) func(context.Context) (bool, ti
 		if s.err != nil {
 			return false, 0, s.err
 		}
-		c := check{Name: "build", State: statePending, key: "run|build"}
-		if s.completed > 0 {
-			at := time.Date(2026, 12, 1, 10, s.completed, 0, 0, time.UTC)
-			c.CompletedAt, c.State = &at, map[string]string{"failed": stateFail}[s.status]
-			if c.State == "" {
-				c.State = statePass
-			}
-		}
-		n := count([]check{c})
-		*cr = result{HeadSHA: s.head, Status: s.status, Checks: []check{c}, Summary: &n}
+		n := count(s.checks)
+		*cr = result{HeadSHA: s.head, Status: s.status, Checks: s.checks, Summary: &n}
 		return s.done, 0, nil
 	}
 }
 
 func runActivity(t *testing.T, o options, since time.Time, prs []prActivity, checks []fakeCheck) []string {
+	t.Helper()
+	got, _ := runActivityResult(t, o, since, prs, checks)
+	return got
+}
+
+func runActivityResult(t *testing.T, o options, since time.Time, prs []prActivity, checks []fakeCheck) ([]string, result) {
 	t.Helper()
 	var cr, res result
 	step := watchActivity(prRef{Host: "github.com", Owner: "o", Repo: "r", Number: 1}, o, since, &res,
@@ -105,44 +118,79 @@ func runActivity(t *testing.T, o options, since time.Time, prs []prActivity, che
 			for _, e := range res.Comments {
 				got = append(got, e.Kind)
 			}
-			return got
+			return got, res
 		}
 		got = append(got, "-")
 	}
-	return got
+	return got, res
+}
+
+func heads(hs ...string) []prActivity {
+	var out []prActivity
+	for _, h := range hs {
+		out = append(out, prActivity{State: "OPEN", HeadSHA: h, Mergeable: "MERGEABLE"})
+	}
+	return out
 }
 
 func TestWatchActivityChecks(t *testing.T) {
-	open := []prActivity{{State: "OPEN", HeadSHA: "h1", Mergeable: "MERGEABLE"}}
-	green := fakeCheck{head: "h1", status: "passed", done: true, completed: 1}
+	green := fakeCheck{head: "h1", status: "passed", done: true, checks: []check{mk("build", statePass, 1, false)}}
+	failedBuild := mk("build", stateFail, 1, false)
 	cases := []struct {
 		name   string
 		o      options
 		since  time.Time
+		prs    []prActivity
 		checks []fakeCheck
 		want   string
 	}{
-		{"already green: not news", options{}, time.Time{}, []fakeCheck{green}, "- - - - - -"},
-		{"--since does not make old checks news", options{}, time.Unix(1, 0), []fakeCheck{green}, "- - - - - -"},
-		{"--sha wants the verdict it names", options{sha: "h1"}, time.Time{}, []fakeCheck{green}, "checks passed"},
-		{"settle running out is not news", options{}, time.Time{},
-			[]fakeCheck{{head: "h1", status: "passed", completed: 1}, green}, "- - - - - -"},
-		{"a re-run on the same commit is", options{}, time.Time{},
-			[]fakeCheck{green, {head: "h1"}, {head: "h1", status: "failed", done: true, completed: 9}}, "- - checks failed"},
-		{"a new head is", options{}, time.Time{},
-			[]fakeCheck{green, {head: "h2", status: "passed", done: true, completed: 5}}, "- checks passed"},
-		{"no baseline while the reads disagree on the head", options{}, time.Time{},
-			[]fakeCheck{{head: "h0", status: "passed", done: true, completed: 1}, green}, "- - - - - -"},
+		{"already green: not news", options{}, time.Time{}, heads("h1"), []fakeCheck{green}, "- - - - - -"},
+		{"--since does not make old checks news", options{}, time.Unix(1, 0), heads("h1"), []fakeCheck{green}, "- - - - - -"},
+		{"--sha wants the verdict it names", options{sha: "h1"}, time.Time{}, heads("h1"), []fakeCheck{green}, "checks passed"},
+		{"settle running out is not news", options{}, time.Time{}, heads("h1"),
+			[]fakeCheck{{head: "h1", status: "passed", checks: green.checks}, green}, "- - - - - -"},
+		{"the workflow run finishing is", options{}, time.Time{}, heads("h1"),
+			[]fakeCheck{{head: "h1", checks: []check{mk("build", statePass, 1, true)}}, green}, "- checks passed"},
+		{"a re-run on the same commit is", options{}, time.Time{}, heads("h1"),
+			[]fakeCheck{green, {head: "h1", checks: []check{mk("build", statePending, 0, true)}},
+				{head: "h1", status: "failed", done: true, checks: []check{mk("build", stateFail, 9, false)}}}, "- - checks failed"},
+		{"a known failure is not news when a sibling passes", options{}, time.Time{}, heads("h1"),
+			[]fakeCheck{{head: "h1", status: "failed", done: true, checks: []check{failedBuild, mk("lint", statePending, 0, false)}},
+				{head: "h1", status: "failed", done: true, checks: []check{failedBuild, mk("lint", statePass, 2, false)}}}, "- - - - - -"},
+		{"a new head is", options{}, time.Time{}, heads("h1", "h2"),
+			[]fakeCheck{green, {head: "h2", status: "passed", done: true, checks: []check{mk("build", statePass, 5, false)}}},
+			"- checks passed"},
+		{"not while the reads disagree on the head", options{}, time.Time{}, heads("h1"),
+			[]fakeCheck{green, {head: "h2", status: "failed", done: true, checks: []check{mk("build", stateFail, 5, false)}}},
+			"- - - - - -"},
+		{"a head that moved before the baseline has no past", options{}, time.Time{}, heads("h1", "h2"),
+			[]fakeCheck{{head: "h2", status: "failed", done: true, checks: []check{mk("build", stateFail, 5, false)}}},
+			"- checks failed"},
 	}
 	for _, c := range cases {
-		if got := strings.Join(runActivity(t, c.o, c.since, open, c.checks), " "); got != c.want {
+		if got := strings.Join(runActivity(t, c.o, c.since, c.prs, c.checks), " "); got != c.want {
 			t.Errorf("%s: %s, want %s", c.name, got, c.want)
 		}
 	}
 }
 
+func TestCheckNews(t *testing.T) {
+	// The order GitHub lists checks in does not matter.
+	a := observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", statePass, 1, false), mk("b", statePass, 1, false)}})
+	b := observeChecks(result{HeadSHA: "h", Checks: []check{mk("b", statePass, 1, false), mk("a", statePass, 1, false)}})
+	if kind, _ := checkNews(b, &a, "passed", true); kind != "" {
+		t.Errorf("reordered checks: %q", kind)
+	}
+	// Two failed attempts of one check are two events.
+	_, id1 := checkNews(observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", stateFail, 1, false)}}), nil, "failed", true)
+	_, id2 := checkNews(observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", stateFail, 2, false)}}), nil, "failed", true)
+	if id1 == "" || id1 == id2 {
+		t.Errorf("attempt ids %q, %q", id1, id2)
+	}
+}
+
 func TestWatchActivityState(t *testing.T) {
-	pending := []fakeCheck{{head: "h1"}}
+	pending := []fakeCheck{{head: "h1", checks: []check{mk("build", statePending, 0, false)}}}
 	pr := func(state, mergeable string, events ...event) prActivity {
 		return prActivity{Viewer: "me", State: state, HeadSHA: "h1", Mergeable: mergeable, Events: events}
 	}
@@ -155,11 +203,17 @@ func TestWatchActivityState(t *testing.T) {
 	}
 	// A failed checks read does not lose a comment already read.
 	if got := runActivity(t, options{}, time.Time{}, []prActivity{pr("OPEN", "MERGEABLE"), pr("OPEN", "MERGEABLE", comment)},
-		[]fakeCheck{{head: "h1"}, {err: errors.New("boom")}}); strings.Join(got, " ") != "- comment" {
+		append(pending, fakeCheck{err: errors.New("boom")})); strings.Join(got, " ") != "- comment" {
 		t.Errorf("checks error: %v", got)
 	}
+	// While --throttle waits, what was seen is already in the result, for a timeout.
+	_, res := runActivityResult(t, options{throttle: durFlag(time.Hour)}, time.Time{},
+		[]prActivity{pr("OPEN", "MERGEABLE"), pr("OPEN", "MERGEABLE", comment)}, pending)
+	if len(res.Comments) != 1 || res.Status != "timeout" {
+		t.Errorf("throttled result: %d events, status %q", len(res.Comments), res.Status)
+	}
 	// Conflicts: only MERGEABLE -> CONFLICTING, across UNKNOWN.
-	for name, seq := range map[string][]string{
+	for want, seq := range map[string][]string{
 		"- - - - - -":        {"UNKNOWN", "CONFLICTING"},
 		"- - merge conflict": {"MERGEABLE", "UNKNOWN", "CONFLICTING"},
 		"- - - - - - ":       {"CONFLICTING", "UNKNOWN", "CONFLICTING"},
@@ -168,8 +222,8 @@ func TestWatchActivityState(t *testing.T) {
 		for _, m := range seq {
 			prs = append(prs, pr("OPEN", m))
 		}
-		if got := strings.Join(runActivity(t, options{}, time.Time{}, prs, pending), " "); got != strings.TrimSpace(name) {
-			t.Errorf("mergeable %v: %s, want %s", seq, got, name)
+		if got := strings.Join(runActivity(t, options{}, time.Time{}, prs, pending), " "); got != strings.TrimSpace(want) {
+			t.Errorf("mergeable %v: %s, want %s", seq, got, want)
 		}
 	}
 }

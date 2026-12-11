@@ -201,8 +201,10 @@ var selfActions = map[string]bool{"removed from merge queue": true}
 // older than that has only scrolled into view, for instance after a deletion.
 func connection(e event) string {
 	switch e.Kind {
-	case "comment", "review", "thread comment":
+	case "comment", "review":
 		return e.Kind
+	case "thread comment":
+		return "thread " + e.Thread // each thread lists its own last 50
 	}
 	return "timeline"
 }
@@ -224,15 +226,25 @@ func newActivityBase(a prActivity) activityBase {
 
 // newActivity picks the events of a that are new: not in base (nil with
 // --since) and created after since, leaving out the viewer's own comments and
-// actions. A PR that is no longer open is reported by its state, so a close
-// event is left out then.
+// actions. A closed PR is reported by its state, so the close that made it
+// closed is left out.
 func newActivity(a prActivity, base *activityBase, since time.Time) []event {
+	lastClose := ""
+	if a.State == "CLOSED" {
+		var at time.Time
+		for _, e := range a.Events {
+			if e.Kind == "closed" && !e.At.Before(at) {
+				lastClose, at = e.id, e.At
+			}
+		}
+	}
 	var out []event
 	for _, e := range a.Events {
-		if !e.At.After(since) || (e.Kind == "closed" && a.State != "OPEN") {
+		if !e.At.After(since) || (lastClose != "" && e.id == lastClose) {
 			continue
 		}
-		if base != nil && (base.ignore[e.id] || !e.At.After(base.newest[connection(e)])) {
+		// Same-second ties with the newest known entry are told apart by id.
+		if base != nil && (base.ignore[e.id] || e.At.Before(base.newest[connection(e)])) {
 			continue
 		}
 		if a.Viewer != "" && sameLogin(e.Author, a.Viewer) && !selfActions[e.Kind] {
@@ -243,15 +255,55 @@ func newActivity(a prActivity, base *activityBase, since time.Time) []event {
 	return out
 }
 
-// checksFingerprint identifies what the checks on the head look like: a re-run
-// on the same commit changes it, a settle period running out does not.
-func checksFingerprint(r result) string {
-	var b strings.Builder
-	b.WriteString(r.HeadSHA)
-	for _, c := range r.Checks {
-		fmt.Fprintf(&b, ";%s|%s|%s", c.key, c.State, timeOf(c.CompletedAt).Format(time.RFC3339Nano))
+// checkState is what the checks on one head commit looked like.
+type checkState struct {
+	head   string
+	failed map[string]bool // failed attempts: check key and completion time
+	green  string          // set when all are complete and none failed: what they were
+}
+
+func observeChecks(r result) checkState {
+	st := checkState{head: r.HeadSHA, failed: map[string]bool{}}
+	checks := append([]check(nil), r.Checks...)
+	sort.Slice(checks, func(i, j int) bool { return checks[i].key < checks[j].key })
+	var green strings.Builder
+	pending := false
+	for _, c := range checks {
+		if c.failed() {
+			st.failed[c.key+"@"+timeOf(c.CompletedAt).Format(time.RFC3339Nano)] = true
+		}
+		pending = pending || c.State == statePending
+		// A workflow run that has not finished may still add jobs.
+		fmt.Fprintf(&green, "%s|%s|%s|%t;", c.key, c.State, timeOf(c.CompletedAt).Format(time.RFC3339Nano), c.suiteActive)
 	}
-	return b.String()
+	if len(st.failed) == 0 && !pending && len(checks) > 0 {
+		st.green = green.String()
+	}
+	return st
+}
+
+// checkNews compares the checks now with how they were when the wait began
+// (base; nil when --sha names the commit, so its verdict is wanted as it is).
+// News is a failed attempt that was not there, or, on a commit that was not
+// already green the same way, a passing verdict.
+func checkNews(now checkState, base *checkState, status string, done bool) (kind, id string) {
+	if base == nil || base.head != now.head {
+		base = &checkState{failed: map[string]bool{}}
+	}
+	var fresh []string
+	for a := range now.failed {
+		if !base.failed[a] {
+			fresh = append(fresh, a)
+		}
+	}
+	sort.Strings(fresh)
+	switch {
+	case len(fresh) > 0:
+		return "checks failed", "checks failed@" + now.head + "@" + strings.Join(fresh, ",")
+	case done && status == "passed" && now.green != base.green:
+		return "checks passed", "checks passed@" + now.head
+	}
+	return "", ""
 }
 
 func activityStep(gh *client, pr prRef, o options, since time.Time, res *result, progress func(string, ...any)) func(context.Context) (bool, time.Duration, error) {
@@ -272,9 +324,11 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 	var base *activityBase
 	first := true
 	mergeable := "" // the last definite answer: MERGEABLE or CONFLICTING
-	// The checks as they were when the wait began; with --sha/--head that
-	// commit's verdict is wanted even if it is already there.
-	checksBase, checksBaseSet := "", o.sha != ""
+	// The checks as they were on the PR's head when the wait began; with
+	// --sha/--head that commit's verdict is wanted even if it is already there.
+	firstHead := ""
+	var checksBase *checkState
+	checksBaseSet := o.sha != ""
 	seen := map[string]event{}
 	var lastFP string
 	var lastChange time.Time
@@ -291,7 +345,8 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 		}
 		seen[e.id] = e // the latest version, should a comment be edited while throttling
 	}
-	finish := func(status string) {
+	// record puts what has been seen into the result, also for a timeout.
+	record := func(status string) {
 		events := make([]event, 0, len(seen))
 		var kinds []string
 		for _, e := range seen {
@@ -314,6 +369,9 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 			return false, 0, err
 		}
 		now := time.Now()
+		if firstHead == "" {
+			firstHead = a.HeadSHA
+		}
 		if base == nil && since.IsZero() {
 			b := newActivityBase(a)
 			base = &b
@@ -335,25 +393,28 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 		if a.State != "OPEN" { // nothing else is coming: no throttle, no checks
 			kind := strings.ToLower(a.State) // merged | closed
 			add(event{Kind: kind, id: kind, fingerprint: kind}, now)
-			finish("activity")
+			record("activity")
 			return true, 0, nil
 		}
 		checksDone, wait, err := checks(ctx)
 		if err != nil && len(seen) == 0 {
 			return false, 0, err
 		}
-		if err == nil {
-			fp := checksFingerprint(*cr)
-			if !checksBaseSet && cr.HeadSHA != "" && cr.HeadSHA == a.HeadSHA {
-				checksBase, checksBaseSet = fp, true
+		// Checks count only when both reads agree on the head they belong to.
+		if err == nil && cr.HeadSHA != "" && cr.HeadSHA == a.HeadSHA {
+			st := observeChecks(*cr)
+			if !checksBaseSet {
+				// Only the commit that was the head when the wait began has
+				// a past; a newer one's checks are all news.
+				if st.head == firstHead {
+					checksBase = &st
+				}
+				checksBaseSet = true
 			}
-			// A verdict on the head commit: failed at the first failure,
-			// passed once everything settled. Nothing to wait for is not news.
-			if checksBaseSet && checksDone && fp != checksBase && (cr.Status == "passed" || cr.Status == "failed") {
-				id := "checks@" + cr.HeadSHA + "@" + cr.Status
+			if kind, id := checkNews(st, checksBase, cr.Status, checksDone); kind != "" {
 				if _, ok := seen[id]; !ok {
 					res.Checks, res.Summary = cr.Checks, cr.Summary // listed only when they are the news
-					add(event{Kind: "checks " + cr.Status, Body: cr.Summary.String(), Commit: cr.HeadSHA,
+					add(event{Kind: kind, Body: cr.Summary.String(), Commit: cr.HeadSHA,
 						URL: pr.WebURL() + "/checks", id: id, fingerprint: id}, now)
 				}
 			}
@@ -384,9 +445,10 @@ func watchActivity(pr prRef, o options, since time.Time, res *result, progress f
 		}
 		first = false
 		if rem := throttle - now.Sub(lastChange); rem > 0 {
+			record("timeout") // what a timeout reports; replaced when the quiet period ends
 			return false, rem, nil
 		}
-		finish("activity")
+		record("activity")
 		return true, 0, nil
 	}
 }

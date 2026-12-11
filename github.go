@@ -101,7 +101,7 @@ func findToken(ctx context.Context, host string) (string, error) {
 		enterprise := strings.EqualFold(os.Getenv("GH_HOST"), host)
 		for _, kv := range os.Environ() {
 			name, _, _ := strings.Cut(kv, "=")
-			switch name {
+			switch strings.ToUpper(name) { // Windows names are case-insensitive
 			case "GH_TOKEN", "GITHUB_TOKEN":
 				continue
 			case "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
