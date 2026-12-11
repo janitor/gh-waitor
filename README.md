@@ -172,6 +172,9 @@ whoever caused it. Events that were there before the wait began are ignored;
 100 reviews, 50 timeline events and 50 comments per review thread. Checks as they stood when the wait began do
 not count either, `--since` or not, unless `--sha` or `--head` names that
 commit; a re-run on the same commit does.
+A check that runs twice with the same start and completion second keeps one
+attempt; if both fail and one was already failed when the wait began, the other
+is not reported.
 `--throttle` waits until events stop coming, for a reviewer posting a batch.
 The output lists every event with its kind; failed checks come with their log
 excerpt. It exits 0 when something happened and 124 on `--timeout`, so an agent

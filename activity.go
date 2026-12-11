@@ -274,11 +274,6 @@ func observeChecks(r result) checkState {
 		if c.failed() {
 			st.failed[attemptKey(c)] = true
 		}
-		for _, id := range c.tiedFailed {
-			tied := c
-			tied.attempt = id
-			st.failed[attemptKey(tied)] = true
-		}
 		pending = pending || c.State == statePending
 		// A workflow run that has not finished may still add jobs.
 		fmt.Fprintf(&green, "%s|%s|%s|%s|%t;", c.key, c.attempt, c.State, timeOf(c.CompletedAt).Format(time.RFC3339Nano),

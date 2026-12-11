@@ -291,11 +291,6 @@ func TestDedupeTie(t *testing.T) {
 			t.Errorf("tie: %+v", got)
 		}
 	}
-	// Two failures tied: one row, but both attempts count for --activity.
-	got := dedupe([]ctxNode{node("B", "FAILURE"), node("A", "FAILURE")})
-	if st := observeChecks(result{HeadSHA: "h", Checks: got}); len(got) != 1 || len(st.failed) != 2 {
-		t.Errorf("tied failures: %+v, %v", got, st.failed)
-	}
 }
 
 func TestTokenEnv(t *testing.T) {
