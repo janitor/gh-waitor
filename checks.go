@@ -31,7 +31,8 @@ type check struct {
 	LogNote string `json:"log_note,omitempty"`
 
 	key         string
-	suiteActive bool // the workflow run that owns this check has not finished
+	attempt     string // GitHub's id of this run or status: tells two attempts apart
+	suiteActive bool   // the workflow run that owns this check has not finished
 	suiteID     string
 }
 
@@ -65,9 +66,9 @@ query($owner:String!,$repo:String!,$number:Int!,$cursor:String){
           pageInfo{hasNextPage endCursor}
           nodes{
             __typename
-            ... on CheckRun{name status conclusion detailsUrl startedAt completedAt
+            ... on CheckRun{id name status conclusion detailsUrl startedAt completedAt
               checkSuite{id status app{slug} workflowRun{event workflow{name}}}}
-            ... on StatusContext{context state targetUrl createdAt}
+            ... on StatusContext{id context state targetUrl createdAt}
           }
         }}
       }}}
@@ -77,6 +78,7 @@ query($owner:String!,$repo:String!,$number:Int!,$cursor:String){
 
 type ctxNode struct {
 	Typename    string `json:"__typename"`
+	ID          string
 	Name        string
 	Status      string
 	Conclusion  string
@@ -100,7 +102,8 @@ type ctxNode struct {
 
 func (n ctxNode) toCheck() check {
 	if n.Typename == "StatusContext" {
-		c := check{Name: n.Context, Detail: n.State, URL: n.TargetURL, StartedAt: n.CreatedAt, key: "status|" + n.Context}
+		c := check{Name: n.Context, Detail: n.State, URL: n.TargetURL, StartedAt: n.CreatedAt, key: "status|" + n.Context,
+			attempt: n.ID}
 		switch n.State {
 		case "SUCCESS":
 			c.State = statePass
@@ -114,7 +117,7 @@ func (n ctxNode) toCheck() check {
 		}
 		return c
 	}
-	c := check{Name: n.Name, URL: n.DetailsURL, StartedAt: n.StartedAt, CompletedAt: n.CompletedAt}
+	c := check{Name: n.Name, URL: n.DetailsURL, StartedAt: n.StartedAt, CompletedAt: n.CompletedAt, attempt: n.ID}
 	event, app := "", ""
 	if s := n.CheckSuite; s != nil {
 		c.suiteActive, c.suiteID = s.Status != "" && s.Status != "COMPLETED", s.ID

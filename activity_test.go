@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -41,6 +42,12 @@ func TestNewActivity(t *testing.T) {
 	if k := ids(newActivity(a, nil, t0.Add(4*time.Minute))); k != "c1,dequeued" {
 		t.Errorf("since: events = %s", k)
 	}
+	// Each thread is its own list: an older comment in another thread counts.
+	threads := newActivityBase(prActivity{Events: []event{{Kind: "thread comment", Thread: "A", At: t0.Add(9 * time.Minute), id: "a1"}}})
+	a.Events = []event{{Kind: "thread comment", Author: "bob", Thread: "B", At: t0.Add(time.Minute), id: "b1"}}
+	if k := ids(newActivity(a, &threads, time.Time{})); k != "b1" {
+		t.Errorf("other thread: events = %s", k)
+	}
 	// A new comment in the same second as the newest known one counts.
 	a.Events = []event{ev("old", "comment", "alice", 3), ev("tie", "comment", "bob", 3)}
 	if k := ids(newActivity(a, &base, time.Time{})); k != "tie" {
@@ -56,10 +63,21 @@ func TestNewActivity(t *testing.T) {
 	if k := ids(newActivity(a, &base, time.Time{})); k != "close1" {
 		t.Errorf("closed: events = %s", k)
 	}
+	// GitHub records a close with a merge; one followed by a reopen is history.
+	a.State = "MERGED"
+	a.Events = []event{ev("close1", "closed", "alice", 10), ev("reopen", "reopened", "alice", 11),
+		ev("close2", "closed", "alice", 12)}
+	if k := ids(newActivity(a, &base, time.Time{})); k != "close1,reopen" {
+		t.Errorf("merged: events = %s", k)
+	}
+	a.Events = a.Events[:2]
+	if k := ids(newActivity(a, &base, time.Time{})); k != "close1,reopen" {
+		t.Errorf("merged without its own close: events = %s", k)
+	}
 }
 
 func mk(name, state string, minute int, running bool) check {
-	c := check{Name: name, State: state, key: "run|" + name, suiteActive: running}
+	c := check{Name: name, State: state, key: "run|" + name, suiteActive: running, attempt: fmt.Sprint(name, minute)}
 	if state != statePending {
 		at := time.Date(2026, 12, 1, 10, minute, 0, 0, time.UTC)
 		c.CompletedAt = &at
@@ -178,14 +196,54 @@ func TestCheckNews(t *testing.T) {
 	// The order GitHub lists checks in does not matter.
 	a := observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", statePass, 1, false), mk("b", statePass, 1, false)}})
 	b := observeChecks(result{HeadSHA: "h", Checks: []check{mk("b", statePass, 1, false), mk("a", statePass, 1, false)}})
-	if kind, _ := checkNews(b, &a, "passed", true); kind != "" {
+	if kind, _ := checkNews(b, map[string]bool{}, a.green, "passed", true); kind != "" {
 		t.Errorf("reordered checks: %q", kind)
 	}
-	// Two failed attempts of one check are two events.
-	_, id1 := checkNews(observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", stateFail, 1, false)}}), nil, "failed", true)
-	_, id2 := checkNews(observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", stateFail, 2, false)}}), nil, "failed", true)
-	if id1 == "" || id1 == id2 {
+	// Two attempts that completed in the same second are still two.
+	known := map[string]bool{}
+	first, second := mk("a", stateFail, 1, false), mk("a", stateFail, 1, false)
+	second.attempt = "other"
+	_, id1 := checkNews(observeChecks(result{HeadSHA: "h", Checks: []check{first}}), known, "", "failed", true)
+	_, id2 := checkNews(observeChecks(result{HeadSHA: "h", Checks: []check{second}}), known, "", "failed", true)
+	if id1 == "" || id2 == "" || id1 == id2 {
 		t.Errorf("attempt ids %q, %q", id1, id2)
+	}
+	// A failure already reported is not news again when fewer remain.
+	known = map[string]bool{}
+	both := observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", stateFail, 1, false), mk("b", stateFail, 1, false)}})
+	one := observeChecks(result{HeadSHA: "h", Checks: []check{mk("a", statePending, 0, false), mk("b", stateFail, 1, false)}})
+	checkNews(both, known, "", "failed", true)
+	if kind, _ := checkNews(one, known, "", "failed", true); kind != "" {
+		t.Errorf("shrinking failures: %q", kind)
+	}
+}
+
+func TestWatchActivityRerunsWhileThrottling(t *testing.T) {
+	pass1 := fakeCheck{head: "h1", status: "passed", done: true, checks: []check{mk("build", statePass, 1, false)}}
+	fail := fakeCheck{head: "h1", status: "failed", done: true, checks: []check{mk("build", stateFail, 2, false)}}
+	pass2 := fakeCheck{head: "h1", status: "passed", done: true, checks: []check{mk("build", statePass, 3, false)}}
+	_, res := runActivityResult(t, options{throttle: durFlag(time.Hour)}, time.Time{}, heads("h1"),
+		[]fakeCheck{{head: "h1", checks: []check{mk("build", statePending, 0, true)}}, pass1, fail, pass2})
+	var kinds []string
+	for _, e := range res.Comments {
+		kinds = append(kinds, e.Kind)
+	}
+	if strings.Join(kinds, ",") != "checks passed,checks failed,checks passed" {
+		t.Errorf("events: %v", kinds)
+	}
+	// The checks as they are now, plus the failed attempt for its log.
+	if len(res.Checks) != 2 || res.Checks[0].State != statePass || res.Checks[1].State != stateFail {
+		t.Errorf("checks: %+v", res.Checks)
+	}
+}
+
+func TestTokenEnv(t *testing.T) {
+	env := []string{"PATH=/bin", "Gh_Token=a", "github_token=b", "Gh_Enterprise_Token=c", "GH_HOST=ghe.corp"}
+	if got := strings.Join(tokenEnv(env, "github.localhost"), " "); got != "PATH=/bin GH_HOST=ghe.corp" {
+		t.Errorf("other host: %s", got)
+	}
+	if got := strings.Join(tokenEnv(env, "GHE.corp"), " "); got != "PATH=/bin Gh_Enterprise_Token=c GH_HOST=ghe.corp" {
+		t.Errorf("GH_HOST: %s", got)
 	}
 }
 
